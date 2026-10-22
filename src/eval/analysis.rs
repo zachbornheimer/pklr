@@ -1166,10 +1166,10 @@ pub(super) fn property_reference_names(prop: &Property) -> HashSet<Name> {
 /// rests on `property_reference_names` finding every property a property
 /// reads. One that reads the module itself (`this`, `module`) or by a computed
 /// key (`DYNAMIC_SIBLING_REF`) is taken to read every other property, so it
-/// can only lengthen the chain. Properties that read each other, as mutually
-/// recursive methods do, have no longest chain: any of them could be the last
-/// reached, so the result is `late.len()`. A property's read of itself is not
-/// counted.
+/// can only lengthen the chain. Properties that read each other, or
+/// themselves, as recursive lambdas do through the previous version they
+/// captured, have no longest chain: a call can go back through as many
+/// versions as it recurses, so the result is `late.len()`.
 pub(super) fn forward_reference_chain(late: &[&Property]) -> usize {
     // Where a pass evaluates each name. A module can list a property twice.
     let mut positions: HashMap<&str, Vec<usize>> = HashMap::default();
@@ -1188,7 +1188,7 @@ pub(super) fn forward_reference_chain(late: &[&Property]) -> usize {
                 if matches!(&*name, DYNAMIC_SIBLING_REF | "this" | "module") {
                     return None;
                 }
-                let Some(at) = positions.get(&*name).filter(|_| *name != *prop.name) else {
+                let Some(at) = positions.get(&*name) else {
                     continue;
                 };
                 match at.iter().rev().find(|&&position| position < index) {

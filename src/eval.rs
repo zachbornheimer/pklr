@@ -10627,4 +10627,9 @@ mod late_binding_pass_tests {
     fn properties_that_read_each_other_have_the_longest_possible_chain() {
         assert_eq!(longest_chain("a = b\nb = a\nc = 1\n"), 3);
     }
+
+    #[test]
+    fn a_property_that_reads_itself_has_the_longest_possible_chain() {
+        assert_eq!(longest_chain("f = (x) -> f.apply(x)\nb = 1\n"), 2);
+    }
 }
