@@ -1166,9 +1166,9 @@ pub(super) fn property_reference_names(prop: &Property) -> HashSet<Name> {
 /// This is a model of how reads travel, not a proof about every program. It
 /// rests on `property_reference_names` finding every property a property
 /// reads. One that reads the module through `this`, `module` or `outer`, or by
-/// a computed key, can read any property and is taken to read all of them,
-/// which can only lengthen the chain. (`DYNAMIC_SIBLING_REF` is only inserted
-/// beside the `module` or `this` it indexes, so it is listed as a guard.)
+/// a computed key (which names the `module` or `this` it indexes), can read
+/// any property and is taken to read all of them, which can only lengthen the
+/// chain.
 /// Properties that read each other, or themselves, as recursive lambdas do
 /// through the previous version they captured, have no longest chain: a call
 /// can go back through as many versions as it recurses, so the result is
@@ -1188,7 +1188,7 @@ pub(super) fn forward_reference_chain(late: &[&Property]) -> usize {
         .map(|(index, prop)| {
             let mut reads = Vec::new();
             for name in property_reference_names(prop) {
-                if matches!(&*name, DYNAMIC_SIBLING_REF | "this" | "module" | "outer") {
+                if matches!(&*name, "this" | "module" | "outer") {
                     return None;
                 }
                 let Some(at) = positions.get(&*name) else {

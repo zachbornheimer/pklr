@@ -10663,10 +10663,12 @@ mod late_binding_pass_tests {
         assert_eq!((without_reads, with_reads), (1 + 1 + 2, 1 + 1 + 4));
     }
 
-    fn longest_chain(source: &str) -> usize {
+    /// The longest chain among the properties of `source`, listed `times`
+    /// times in a row as an amending module lists those it inherits.
+    fn longest_chain_listed(source: &str, times: usize) -> usize {
         let tokens = crate::lexer::lex(source).unwrap();
         let module = crate::parser::parse(&tokens).unwrap();
-        let late: Vec<&Property> = module
+        let once: Vec<&Property> = module
             .body
             .iter()
             .filter_map(|entry| match entry {
@@ -10674,7 +10676,53 @@ mod late_binding_pass_tests {
                 _ => None,
             })
             .collect();
+        let late: Vec<&Property> = (0..times).flat_map(|_| once.iter().copied()).collect();
         forward_reference_chain(&late)
+    }
+
+    fn longest_chain(source: &str) -> usize {
+        longest_chain_listed(source, 1)
+    }
+
+    fn references(source: &str) -> Vec<String> {
+        let tokens = crate::lexer::lex(source).unwrap();
+        let module = crate::parser::parse(&tokens).unwrap();
+        let Some(Entry::Property(prop)) = module.body.first() else {
+            panic!("expected a property");
+        };
+        let mut names: Vec<String> = super::property_reference_names(prop)
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A read by computed key names the module it indexes, so the chain does
+    /// not need to treat `DYNAMIC_SIBLING_REF` itself as a read of everything.
+    #[test]
+    fn a_read_by_computed_key_names_the_module_it_reads_through() {
+        for source in [
+            "m = module[\"B\".toLowerCase()]\n",
+            "m = this[\"B\".toLowerCase()]\n",
+            "local m = module\n",
+            "local m = this\n",
+        ] {
+            let names = references(source);
+            assert!(
+                names.iter().any(|name| name == "module" || name == "this"),
+                "{source:?} references only {names:?}"
+            );
+        }
+    }
+
+    /// Which earlier copy of a property a later one reads changes how many
+    /// forward references stand in its way: `b` reads the copy of `d` just
+    /// before it, whose own read of `a` is not forward, and not the first.
+    #[test]
+    fn a_property_reads_the_latest_earlier_copy_of_what_it_reads() {
+        let source = "d = a\nc = b + d\nb = d\na = 1\n";
+        assert_eq!(longest_chain_listed(source, 2), 1);
     }
 
     #[test]
