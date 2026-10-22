@@ -124,8 +124,8 @@ pub struct Evaluator {
     /// Total entries visited by guard-registry cleanup, for amortization tests.
     lambda_guard_prune_scans: usize,
     #[cfg(test)]
-    /// Properties evaluated by late-binding passes, for convergence tests.
-    late_property_evals: usize,
+    /// Late-binding passes run, for convergence tests.
+    late_passes_run: usize,
     /// Resources read in this run, by URI. As in Pkl, reading a resource again
     /// returns the first result, so reads are deterministic.
     resource_cache: HashMap<String, Value>,
@@ -828,7 +828,7 @@ impl Evaluator {
             #[cfg(test)]
             lambda_guard_prune_scans: 0,
             #[cfg(test)]
-            late_property_evals: 0,
+            late_passes_run: 0,
             resource_cache: HashMap::default(),
             allowed_resources: DEFAULT_ALLOWED_RESOURCES
                 .iter()
@@ -3144,6 +3144,10 @@ impl Evaluator {
         let mut pass = 0;
         let mut unchanged_passes = 0;
         loop {
+            #[cfg(test)]
+            {
+                self.late_passes_run += 1;
+            }
             let mut changed = pass == 0;
             // A property failed in a pass before the last. The error must
             // still surface from the last pass, as it did when every pass ran.
@@ -3153,10 +3157,6 @@ impl Evaluator {
                     || reads_super.contains(prop.name.as_ref())
                 {
                     continue;
-                }
-                #[cfg(test)]
-                {
-                    self.late_property_evals += 1;
                 }
                 match self.eval_property(prop, &scope, depth) {
                     Ok(Some(value)) => {
@@ -3197,10 +3197,6 @@ impl Evaluator {
                     .is_some_and(|fields| !fields.contains(&prop.name))
                 {
                     continue;
-                }
-                #[cfg(test)]
-                {
-                    self.late_property_evals += 1;
                 }
                 match self.eval_property(prop, &scope, depth).and_then(|value| {
                     if synthesized_inherited_types.contains(prop.name.as_ref())
@@ -10544,17 +10540,28 @@ mod late_binding_pass_tests {
     const PROPERTIES: usize = 60;
 
     /// A pass per property over `PROPERTIES` properties takes more than
-    /// `PROPERTIES` squared evaluations; settling takes a few passes.
-    const MAX_EVALUATIONS: usize = PROPERTIES * PROPERTIES;
+    /// `PROPERTIES` passes; settling takes a few.
+    const MAX_PASSES: usize = PROPERTIES / 4;
 
-    #[test]
-    fn amending_module_does_not_run_a_pass_per_inherited_property() {
+    /// Evaluate `Child.pkl`, which amends `Template.pkl`, and return the
+    /// result with the number of late-binding passes it ran.
+    fn evaluate_amendment(template: &str, child: &str) -> (serde_json::Value, usize) {
         let dir = std::env::temp_dir().join(format!(
             "pklr-late-passes-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Template.pkl"), template).unwrap();
+        std::fs::write(dir.join("Child.pkl"), child).unwrap();
+        let mut evaluator = Evaluator::default();
+        let value = evaluator.eval_file(&dir.join("Child.pkl"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        (value.unwrap().to_json(), evaluator.late_passes_run)
+    }
+
+    #[test]
+    fn amending_module_does_not_run_a_pass_per_inherited_property() {
         // `base`, then `p1 = base + 1`, `p2 = p1 + 1`, and so on.
         let mut template = String::from("base = 1\n");
         for n in 1..=PROPERTIES {
@@ -10565,24 +10572,38 @@ mod late_binding_pass_tests {
             };
             template.push_str(&format!("p{n} = {previous} + 1\n"));
         }
-        std::fs::write(dir.join("Template.pkl"), template).unwrap();
-        std::fs::write(
-            dir.join("Child.pkl"),
-            "amends \"Template.pkl\"\nbase = 10\n",
-        )
-        .unwrap();
+        let (json, passes) = evaluate_amendment(&template, "amends \"Template.pkl\"\nbase = 10\n");
 
-        let mut evaluator = Evaluator::default();
-        let value = evaluator.eval_file(&dir.join("Child.pkl"));
-        std::fs::remove_dir_all(&dir).unwrap();
-
-        let json = value.unwrap().to_json();
         assert_eq!(json[format!("p{PROPERTIES}")], 10 + PROPERTIES);
         assert!(
-            evaluator.late_property_evals <= MAX_EVALUATIONS,
-            "{} late-bound evaluations for {PROPERTIES} properties (at most {MAX_EVALUATIONS} expected)",
-            evaluator.late_property_evals
+            passes <= MAX_PASSES,
+            "{passes} late-binding passes for {PROPERTIES} properties (at most {MAX_PASSES} expected)"
         );
+    }
+
+    /// `x0 = x1`, `x1 = x2`, and so on to `x{reads} = 1`, with an unrelated
+    /// `w` for the amending module to override, so no value ever changes.
+    fn chain_of_reads(reads: usize) -> String {
+        let mut template = String::new();
+        for n in 0..reads {
+            template.push_str(&format!("x{n} = x{}\n", n + 1));
+        }
+        template.push_str(&format!("x{reads} = 1\nw = 0\n"));
+        template
+    }
+
+    /// Passes that change nothing still run until more of them than the
+    /// longest chain of forward references have passed, and that margin is
+    /// what carries a change through a capture that lags behind. Counted: the
+    /// template's own pass, pass 0 of the amending module, and two quiet
+    /// passes beyond the chain. The amending module lists inherited properties
+    /// twice, so `x0 = x1` and `x1 = x2` in the second copy read the first.
+    #[test]
+    fn quiet_passes_run_past_the_longest_forward_chain() {
+        let child = "amends \"Template.pkl\"\nw = 5\n";
+        let (_, without_reads) = evaluate_amendment(&chain_of_reads(0), child);
+        let (_, with_reads) = evaluate_amendment(&chain_of_reads(4), child);
+        assert_eq!((without_reads, with_reads), (1 + 1 + 2, 1 + 1 + 4));
     }
 
     fn longest_chain(source: &str) -> usize {
