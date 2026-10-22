@@ -61,6 +61,15 @@ const MODULE_OUTPUT_TEXT_CONTEXT: &str = "\0pklr:module-output-text-context";
 /// an evaluation boundary always removes dropped entries.
 const LAMBDA_GUARD_PRUNE_MIN: usize = 64;
 
+/// How many late-binding passes in a row must change no value before the
+/// passes stop. One such pass shows the values are settled, but an object or
+/// lambda made in a pass captures the scope as the previous pass left it, and
+/// an amendment evaluates the object again in that capture. A capture can
+/// still hold an old value after the values have settled, and each further
+/// pass makes one more level of nested captures current. Chains of amended
+/// objects that read later properties needed up to this many in testing.
+const LATE_UNCHANGED_PASSES: usize = 4;
+
 /// A delayed evaluation error shared by every copy of one lambda value.
 #[derive(Debug, Clone, Default)]
 struct LambdaGuard(Arc<RwLock<Option<Arc<str>>>>);
@@ -123,6 +132,9 @@ pub struct Evaluator {
     #[cfg(test)]
     /// Total entries visited by guard-registry cleanup, for amortization tests.
     lambda_guard_prune_scans: usize,
+    #[cfg(test)]
+    /// Properties evaluated by late-binding passes, for convergence tests.
+    late_property_evals: usize,
     /// Resources read in this run, by URI. As in Pkl, reading a resource again
     /// returns the first result, so reads are deterministic.
     resource_cache: HashMap<String, Value>,
@@ -824,6 +836,8 @@ impl Evaluator {
             lambda_guard_prune_at: LAMBDA_GUARD_PRUNE_MIN,
             #[cfg(test)]
             lambda_guard_prune_scans: 0,
+            #[cfg(test)]
+            late_property_evals: 0,
             resource_cache: HashMap::default(),
             allowed_resources: DEFAULT_ALLOWED_RESOURCES
                 .iter()
@@ -3107,15 +3121,35 @@ impl Evaluator {
         } else {
             HashSet::default()
         };
-        for pass in 0..=late_passes {
+        // Each pass reads only the scope the previous one left, so a pass that
+        // leaves every value as it found it would be repeated exactly by all
+        // the rest. Once enough passes in a row change nothing, the passes
+        // stop. A module then costs a few passes, not `late_passes` of them.
+        // `late_passes` stays as the bound for values `same_data` cannot show
+        // equal, such as a NaN.
+        //
+        // Pass 0 never counts as unchanged: it starts from the values the base
+        // module computed.
+        let mut pass = 0;
+        let mut unchanged_passes = 0;
+        loop {
+            let mut changed = pass == 0;
+            // A property failed in a pass before the last. The error must
+            // still surface from the last pass, as it did when every pass ran.
+            let mut deferred_error = false;
             for prop in &late_inherited_properties {
                 if child_property_names.contains(prop.name.as_ref())
                     || reads_super.contains(prop.name.as_ref())
                 {
                     continue;
                 }
+                #[cfg(test)]
+                {
+                    self.late_property_evals += 1;
+                }
                 match self.eval_property(prop, &scope, depth) {
                     Ok(Some(value)) => {
+                        changed = changed || replaces_value(&scope, &prop.name, &value);
                         scope.set(&prop.name, value.clone());
                         module_props_insert(
                             &mut scope,
@@ -3139,7 +3173,10 @@ impl Evaluator {
                     Err(Error::Eval(message))
                         if pass < late_passes
                             || (module_is_abstract(module)
-                                && is_unresolved_template_error(&message)) => {}
+                                && is_unresolved_template_error(&message)) =>
+                    {
+                        deferred_error = true;
+                    }
                     Err(error) => return Err(error),
                 }
             }
@@ -3150,6 +3187,10 @@ impl Evaluator {
                 {
                     continue;
                 }
+                #[cfg(test)]
+                {
+                    self.late_property_evals += 1;
+                }
                 match self.eval_property(prop, &scope, depth).and_then(|value| {
                     if synthesized_inherited_types.contains(prop.name.as_ref())
                         && let (Some(value), Some(ty)) = (&value, &prop.type_ann)
@@ -3159,6 +3200,7 @@ impl Evaluator {
                     Ok(value)
                 }) {
                     Ok(Some(value)) => {
+                        changed = changed || replaces_value(&scope, &prop.name, &value);
                         scope.set(&prop.name, value.clone());
                         if has_modifier(&prop.modifiers, Modifier::Local) {
                             continue;
@@ -3185,10 +3227,24 @@ impl Evaluator {
                     Err(Error::Eval(message))
                         if pass < late_passes
                             || (module_is_abstract(module)
-                                && is_unresolved_template_error(&message)) => {}
+                                && is_unresolved_template_error(&message)) =>
+                    {
+                        deferred_error = true;
+                    }
                     Err(error) => return Err(error),
                 }
             }
+            if pass == late_passes {
+                break;
+            }
+            unchanged_passes = if changed { 0 } else { unchanged_passes + 1 };
+            pass = if unchanged_passes < LATE_UNCHANGED_PASSES {
+                pass + 1
+            } else if deferred_error {
+                late_passes
+            } else {
+                break;
+            };
         }
 
         if depth == 0 {
@@ -10463,5 +10519,159 @@ result = (base) { old = super.old + super.old }
                 .warned_deprecated
                 .contains(&("old".into(), Some("use replacement".into())))
         );
+    }
+}
+
+/// Late-binding passes re-evaluate every inherited property. They must stop
+/// once the values settle, not run once per inherited property.
+#[cfg(all(test, feature = "native-io"))]
+mod late_binding_pass_tests {
+    use super::Evaluator;
+
+    /// How many properties each module of a test declares.
+    const PROPERTIES: usize = 60;
+
+    /// The most late-bound property evaluations a test may take: a handful of
+    /// passes over `PROPERTIES` properties, which an amending module can list
+    /// twice. A pass per property takes more than ten times as many.
+    const MAX_EVALUATIONS: usize = PROPERTIES * 20;
+
+    /// A directory of modules, removed when dropped.
+    struct Modules(std::path::PathBuf);
+
+    impl Modules {
+        fn new(name: &str, files: &[(&str, String)]) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "pklr-late-passes-{name}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            for (file, source) in files {
+                std::fs::write(dir.join(file), source).unwrap();
+            }
+            Modules(dir)
+        }
+
+        /// Evaluate `main` and count the late-bound properties evaluated.
+        fn eval(&self, main: &str) -> (crate::Result<serde_json::Value>, usize) {
+            let mut evaluator = Evaluator::default();
+            let value = evaluator
+                .eval_file(&self.0.join(main))
+                .map(|value| value.to_json());
+            (value, evaluator.late_property_evals)
+        }
+    }
+
+    impl Drop for Modules {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// `base`, then `p1 = base + 1`, `p2 = p1 + 1`, and so on.
+    fn chain(extra: &str) -> String {
+        let mut source = format!("base = 1\n{extra}");
+        for n in 1..=PROPERTIES {
+            let previous = if n == 1 {
+                "base".to_string()
+            } else {
+                format!("p{}", n - 1)
+            };
+            source.push_str(&format!("p{n} = {previous} + 1\n"));
+        }
+        source
+    }
+
+    fn assert_few_evaluations(evaluations: usize) {
+        assert!(
+            evaluations <= MAX_EVALUATIONS,
+            "{evaluations} late-bound evaluations for {PROPERTIES} properties \
+             (at most {MAX_EVALUATIONS} expected)"
+        );
+    }
+
+    #[test]
+    fn amending_module_stops_late_binding_once_values_settle() {
+        let modules = Modules::new(
+            "amend",
+            &[
+                ("Template.pkl", chain("")),
+                (
+                    "Child.pkl",
+                    "amends \"Template.pkl\"\nbase = 10\n".to_string(),
+                ),
+            ],
+        );
+        let (json, evaluations) = modules.eval("Child.pkl");
+        let json = json.unwrap();
+        assert_eq!(json["p1"], 11);
+        assert_eq!(json[format!("p{PROPERTIES}")], 10 + PROPERTIES);
+        assert_few_evaluations(evaluations);
+    }
+
+    #[test]
+    fn module_amending_an_amending_module_stops_once_values_settle() {
+        let modules = Modules::new(
+            "wrapper",
+            &[
+                ("Template.pkl", chain("")),
+                (
+                    "Middle.pkl",
+                    "amends \"Template.pkl\"\nextra = p5 * 2\n".to_string(),
+                ),
+                (
+                    "Wrapper.pkl",
+                    "amends \"Middle.pkl\"\nbase = 10\n".to_string(),
+                ),
+            ],
+        );
+        let (json, evaluations) = modules.eval("Wrapper.pkl");
+        let json = json.unwrap();
+        assert_eq!(json["extra"], 30);
+        assert_eq!(json[format!("p{PROPERTIES}")], 10 + PROPERTIES);
+        assert_few_evaluations(evaluations);
+    }
+
+    /// A method is a new lambda each time it is evaluated. It still settles
+    /// when its body and what it captured do not change.
+    #[test]
+    fn inherited_methods_do_not_keep_late_binding_running() {
+        let modules = Modules::new(
+            "method",
+            &[
+                (
+                    "Template.pkl",
+                    chain("function scaled(x) = x * base\ndoubled = scaled(2)\n"),
+                ),
+                (
+                    "Child.pkl",
+                    "amends \"Template.pkl\"\nbase = 10\n".to_string(),
+                ),
+            ],
+        );
+        let (json, evaluations) = modules.eval("Child.pkl");
+        assert_eq!(json.unwrap()["doubled"], 20);
+        assert_few_evaluations(evaluations);
+    }
+
+    /// An error is only reported by the last pass. Stopping early must not
+    /// lose it.
+    #[test]
+    fn error_no_pass_resolves_is_still_reported_without_every_pass() {
+        let modules = Modules::new(
+            "error",
+            &[
+                ("Template.pkl", chain("bad = throw(\"boom\")\n")),
+                (
+                    "Child.pkl",
+                    "amends \"Template.pkl\"\nbase = 10\n".to_string(),
+                ),
+            ],
+        );
+        let (json, evaluations) = modules.eval("Child.pkl");
+        let error = json.unwrap_err().to_string();
+        assert!(error.contains("boom"), "unexpected error: {error}");
+        assert_few_evaluations(evaluations);
     }
 }
