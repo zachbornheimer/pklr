@@ -1217,6 +1217,12 @@ mod same_data_tests {
         assert!(nested(SAME_DATA_MAX_DEPTH / 2).same_data(&nested(SAME_DATA_MAX_DEPTH / 2)));
         assert!(nested(SAME_DATA_MAX_DEPTH).same_data(&nested(SAME_DATA_MAX_DEPTH)));
         assert!(!nested(SAME_DATA_MAX_DEPTH + 1).same_data(&nested(SAME_DATA_MAX_DEPTH + 1)));
+
+        // Far deeper than a test thread's stack could follow. The values are
+        // leaked because dropping them recurses just as deep.
+        let (a, b) = (nested(100_000), nested(100_000));
+        assert!(!a.same_data(&b));
+        std::mem::forget((a, b));
     }
 
     fn lambda_over(body: &Arc<Expr>, env: Vec<(&str, Value)>) -> Value {

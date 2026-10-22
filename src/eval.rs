@@ -10742,6 +10742,7 @@ mod late_binding_pass_tests {
         assert_eq!(longest_chain("m = module\nb = 1\n"), 1);
         assert_eq!(longest_chain("m = module\nb = a\na = 1\n"), 2);
         assert_eq!(longest_chain("b = 1\nm = module\n"), 0);
+        assert_eq!(longest_chain("m = this\nb = 1\n"), 1);
     }
 
     #[test]
