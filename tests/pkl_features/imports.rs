@@ -3186,3 +3186,23 @@ fn late_binding_reaches_through_a_long_chain_of_amended_objects() {
 
     assert_eq!(eval_chain(dir.join("main.pkl"))["res"], 11);
 }
+
+#[test]
+fn late_binding_reaches_through_a_recursive_lambda() {
+    let temp = TestTempDir::new("pklr_test_late_binding_recursive_lambda");
+    let dir = temp.path();
+    // Each call goes back through the version of `sum` captured by the one
+    // before it, so `sum.apply(8)` needs eight passes before it is defined.
+    std::fs::write(
+        dir.join("Template.pkl"),
+        "hidden sum = (x) -> if (x <= 0) first else sum.apply(x - 1) + step\nres = sum.apply(8)\nfirst = 2\nstep = 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.pkl"),
+        "amends \"Template.pkl\"\nfirst = 100\nstep = 4\n",
+    )
+    .unwrap();
+
+    assert_eq!(eval_chain(dir.join("main.pkl"))["res"], 132);
+}
