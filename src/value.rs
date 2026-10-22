@@ -807,8 +807,8 @@ fn object_shape(source: Option<&ObjectSource>) -> (ObjectKind, Option<&str>, Opt
     })
 }
 
-/// How deeply `same_data` follows nested values before it gives up. Each level
-/// takes a stack frame, and only iteration builds values nested this deeply.
+/// How deeply `same_data` follows nested values. Each level takes a stack
+/// frame, so a value nested deeper is treated as not known to be equal.
 const SAME_DATA_MAX_DEPTH: usize = 512;
 
 /// Objects, lists and captured scopes already found equal, by address, and
@@ -905,8 +905,8 @@ impl Value {
     /// This is not `==`. An object's [`ObjectSource`] holds the scopes it was
     /// defined in, which share structure with the objects they contain, so
     /// comparing them is exponential in how deeply objects nest. Here only
-    /// what the object holds is compared, and a shared object or list is
-    /// recognized by address, so the time is linear in the value's size.
+    /// what the object holds is compared, and a pair of shared objects or
+    /// lists is not compared twice.
     ///
     /// `false` means "not known to be equal", not "different": a value nested
     /// more than `SAME_DATA_MAX_DEPTH` levels deep is not followed, so the
@@ -1215,6 +1215,71 @@ mod same_data_tests {
             value
         }
         assert!(nested(SAME_DATA_MAX_DEPTH / 2).same_data(&nested(SAME_DATA_MAX_DEPTH / 2)));
-        assert!(!nested(SAME_DATA_MAX_DEPTH * 4).same_data(&nested(SAME_DATA_MAX_DEPTH * 4)));
+        assert!(nested(SAME_DATA_MAX_DEPTH).same_data(&nested(SAME_DATA_MAX_DEPTH)));
+        assert!(!nested(SAME_DATA_MAX_DEPTH + 1).same_data(&nested(SAME_DATA_MAX_DEPTH + 1)));
+    }
+
+    fn lambda_over(body: &Arc<Expr>, env: Vec<(&str, Value)>) -> Value {
+        let env: ScopeMap = env.into_iter().map(|(k, v)| (k.into(), v)).collect();
+        Value::Lambda(
+            Arc::from(vec!["x".to_string()]),
+            Arc::clone(body),
+            Arc::new(env),
+        )
+    }
+
+    /// Two evaluations of one lambda expression share its body, so what tells
+    /// them apart is what each captured.
+    #[test]
+    fn lambdas_sharing_a_body_differ_in_what_they_captured() {
+        let body = Arc::new(Expr::Ident("x".into()));
+        let a = lambda_over(&body, vec![("n", Value::Int(1))]);
+        assert!(a.same_data(&lambda_over(&body, vec![("n", Value::Int(1))])));
+        assert!(!a.same_data(&lambda_over(&body, vec![("n", Value::Int(2))])));
+    }
+
+    #[test]
+    fn objects_and_lists_with_other_keys_or_lengths_are_not_the_same() {
+        let one = |key| object(vec![(key, Value::Int(1))]);
+        assert!(one("x").same_data(&one("x")));
+        assert!(!one("x").same_data(&one("y")));
+
+        let list = |items: Vec<Value>| Value::List(ListValue::new(ListKind::List, items));
+        let two = list(vec![Value::Int(1), Value::Int(2)]);
+        assert!(two.same_data(&list(vec![Value::Int(1), Value::Int(2)])));
+        assert!(!two.same_data(&list(vec![Value::Int(1), Value::Int(2), Value::Int(3)])));
+        assert!(!list(vec![Value::Int(1), Value::Int(2), Value::Int(3)]).same_data(&two));
+    }
+
+    /// `a` captures `shared`, so `shared` is first compared inside a capture,
+    /// where the lambda in it only has to have the same body. Compared again
+    /// as a member of its own, the lambda must also have captured the same.
+    #[test]
+    fn a_pair_found_equal_inside_a_capture_is_compared_again_outside_it() {
+        let body = Arc::new(Expr::Ident("x".into()));
+        let object_holding = |n: i64| {
+            let shared = object(vec![("f", lambda_over(&body, vec![("n", Value::Int(n))]))]);
+            let capturing = lambda_over(&body, vec![("shared", shared.clone())]);
+            object(vec![("a", capturing), ("b", shared)])
+        };
+        assert!(object_holding(1).same_data(&object_holding(1)));
+        assert!(!object_holding(1).same_data(&object_holding(2)));
+    }
+
+    /// Objects with the same members are not the same when one is a `Mapping`
+    /// or an instance of a class and the other a `Dynamic`.
+    #[cfg(feature = "native-io")]
+    #[test]
+    fn objects_of_other_kinds_are_not_the_same_with_the_same_members() {
+        let source = "class C { k = 1 }\nd = new Dynamic { k = 1 }\nd2 = new Dynamic { k = 1 }\nm = new Mapping { [\"k\"] = 1 }\nc = new C {}\n";
+        let module = crate::eval::Evaluator::new()
+            .eval_source(source, std::path::Path::new("kinds.pkl"))
+            .unwrap();
+        let Value::Object(members, _) = &module else {
+            panic!("expected an object");
+        };
+        assert!(members["d"].same_data(&members["d2"]));
+        assert!(!members["d"].same_data(&members["m"]));
+        assert!(!members["d"].same_data(&members["c"]));
     }
 }

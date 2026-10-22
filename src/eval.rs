@@ -61,6 +61,13 @@ const MODULE_OUTPUT_TEXT_CONTEXT: &str = "\0pklr:module-output-text-context";
 /// an evaluation boundary always removes dropped entries.
 const LAMBDA_GUARD_PRUNE_MIN: usize = 64;
 
+/// How many more quiet late-binding passes than the longest chain of forward
+/// references (`forward_reference_chain`) run before the passes stop. The chain
+/// is what the model of how reads travel needs; this is slack for reads the
+/// model misses, and it is not derived. Each pass of slack costs a pass over
+/// every late property.
+const QUIET_PASS_MARGIN: usize = 2;
+
 /// A delayed evaluation error shared by every copy of one lambda value.
 #[derive(Debug, Clone, Default)]
 struct LambdaGuard(Arc<RwLock<Option<Arc<str>>>>);
@@ -3119,16 +3126,17 @@ impl Evaluator {
         // keeps the scope it was made in, so a change reaches a property that
         // reads it through such a capture one pass later for every forward
         // reference on the way, and no value changes while it travels. A pass
-        // that changes nothing is therefore not necessarily the last. The
-        // passes stop once more of them in a row than that longest chain of
-        // forward references (`forward_reference_chain`) have changed nothing,
-        // or at `late_passes`, which is what they ran to before. A value
-        // `same_data` cannot show equal keeps them running to that bound.
+        // that changes nothing is therefore not necessarily the last.
         //
-        // This assumes the reference analysis misses no read: a property it
-        // does not see reading another can stop the passes before a change
-        // reaches it. It counts a read of `this`, `module` or a computed key
-        // as a read of every property.
+        // `forward_reference_chain` finds the longest chain of such forward
+        // references. As many quiet passes in a row as that are enough if the
+        // model holds, and `QUIET_PASS_MARGIN` more run as slack. The values
+        // are what end the loop, and they are the safety net for reads the
+        // model misses: a pass that changes a value keeps it running. A count
+        // of passes alone, without watching the values, gave wrong results on
+        // such programs. The loop never runs past `late_passes`, which is what
+        // it ran to before, and a value `same_data` cannot show equal keeps it
+        // running to that bound.
         //
         // Pass 0 never counts as unchanged: it starts from the values the base
         // module computed.
@@ -3141,7 +3149,10 @@ impl Evaluator {
             })
             .chain(late_child_properties.iter().copied())
             .collect();
-        let settled_after = forward_reference_chain(&late_order) + 2;
+        let settled_after = forward_reference_chain(&late_order) + QUIET_PASS_MARGIN;
+        // With no room to stop early the loop runs to `late_passes` as it
+        // always did, and there is no need to compare values.
+        let track_changes = settled_after < late_passes;
         let mut pass = 0;
         let mut unchanged_passes = 0;
         loop {
@@ -3149,7 +3160,7 @@ impl Evaluator {
             {
                 self.late_passes_run += 1;
             }
-            let mut changed = pass == 0;
+            let mut changed = pass == 0 || !track_changes;
             // A property failed in a pass before the last. The error must
             // still surface from the last pass, as it did when every pass ran.
             let mut deferred_error = false;
@@ -10570,7 +10581,9 @@ result = (base) { old = super.old + super.old }
 /// once the values settle, not run once per inherited property.
 #[cfg(all(test, feature = "native-io"))]
 mod late_binding_pass_tests {
-    use super::{Entry, Evaluator, Property, forward_reference_chain};
+    use super::{
+        Entry, Evaluator, Property, Scope, Value, forward_reference_chain, replaces_value,
+    };
 
     /// How many properties the template declares.
     const PROPERTIES: usize = 60;
@@ -10579,20 +10592,28 @@ mod late_binding_pass_tests {
     /// `PROPERTIES` passes; settling takes a few.
     const MAX_PASSES: usize = PROPERTIES / 4;
 
+    /// A directory of modules, removed when dropped.
+    struct Modules(std::path::PathBuf);
+
+    impl Drop for Modules {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// Evaluate `Child.pkl`, which amends `Template.pkl`, and return the
     /// result with the number of late-binding passes it ran.
     fn evaluate_amendment(template: &str, child: &str) -> (serde_json::Value, usize) {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = Modules(std::env::temp_dir().join(format!(
             "pklr-late-passes-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("Template.pkl"), template).unwrap();
-        std::fs::write(dir.join("Child.pkl"), child).unwrap();
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::write(dir.0.join("Template.pkl"), template).unwrap();
+        std::fs::write(dir.0.join("Child.pkl"), child).unwrap();
         let mut evaluator = Evaluator::default();
-        let value = evaluator.eval_file(&dir.join("Child.pkl"));
-        std::fs::remove_dir_all(&dir).unwrap();
+        let value = evaluator.eval_file(&dir.0.join("Child.pkl"));
         (value.unwrap().to_json(), evaluator.late_passes_run)
     }
 
@@ -10688,5 +10709,20 @@ mod late_binding_pass_tests {
     #[test]
     fn a_property_that_reads_itself_has_the_longest_possible_chain() {
         assert_eq!(longest_chain("f = (x) -> f.apply(x)\nb = 1\n"), 2);
+    }
+
+    #[test]
+    fn a_property_that_reads_through_outer_reads_all_the_later_properties() {
+        assert_eq!(longest_chain("o = new { v = outer.x }\nx = 1\n"), 1);
+        assert_eq!(longest_chain("o = new { v = 1 }\nx = 1\n"), 0);
+    }
+
+    #[test]
+    fn a_value_replaces_a_binding_unless_it_is_known_to_be_the_same() {
+        let mut scope = Scope::default();
+        scope.set("a", Value::Int(1));
+        assert!(!replaces_value(&scope, "a", &Value::Int(1)));
+        assert!(replaces_value(&scope, "a", &Value::Int(2)));
+        assert!(replaces_value(&scope, "missing", &Value::Int(1)));
     }
 }

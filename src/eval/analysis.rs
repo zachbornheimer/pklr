@@ -1159,17 +1159,20 @@ pub(super) fn property_reference_names(prop: &Property) -> HashSet<Name> {
 /// lambda made in the pass captures the scope in that state. A change thus
 /// reaches a property that reads it through such a capture one pass later for
 /// every forward reference on the way, and no value changes while it travels.
-/// Late binding can only stop once more passes than this in a row have
-/// changed nothing.
+/// If that holds, a change still on its way shows up within this many passes
+/// of the previous one, so this many passes in a row that change nothing show
+/// that none is coming.
 ///
 /// This is a model of how reads travel, not a proof about every program. It
 /// rests on `property_reference_names` finding every property a property
-/// reads. One that reads the module itself (`this`, `module`) or by a computed
-/// key (`DYNAMIC_SIBLING_REF`) is taken to read every other property, so it
-/// can only lengthen the chain. Properties that read each other, or
-/// themselves, as recursive lambdas do through the previous version they
-/// captured, have no longest chain: a call can go back through as many
-/// versions as it recurses, so the result is `late.len()`.
+/// reads. One that reads the module through `this`, `module` or `outer`, or by
+/// a computed key, can read any property and is taken to read all of them,
+/// which can only lengthen the chain. (`DYNAMIC_SIBLING_REF` is only inserted
+/// beside the `module` or `this` it indexes, so it is listed as a guard.)
+/// Properties that read each other, or themselves, as recursive lambdas do
+/// through the previous version they captured, have no longest chain: a call
+/// can go back through as many versions as it recurses, so the result is
+/// `late.len()`.
 pub(super) fn forward_reference_chain(late: &[&Property]) -> usize {
     // Where a pass evaluates each name. A module can list a property twice.
     let mut positions: HashMap<&str, Vec<usize>> = HashMap::default();
@@ -1185,7 +1188,7 @@ pub(super) fn forward_reference_chain(late: &[&Property]) -> usize {
         .map(|(index, prop)| {
             let mut reads = Vec::new();
             for name in property_reference_names(prop) {
-                if matches!(&*name, DYNAMIC_SIBLING_REF | "this" | "module") {
+                if matches!(&*name, DYNAMIC_SIBLING_REF | "this" | "module" | "outer") {
                     return None;
                 }
                 let Some(at) = positions.get(&*name) else {
