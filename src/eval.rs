@@ -10947,17 +10947,22 @@ mod late_binding_pass_tests {
         let (json, passes) = evaluate_amendment(&chain_of_lambdas_reading_the_module(30), child);
         assert_eq!(json["res"], 2);
         // The template's own pass and pass 0 of the amending module, then a pass for
-        // each of the inherited properties, listed twice, and one more.
-        assert_eq!(passes, 2 + 2 * 31, "every pass runs");
+        // each of the inherited properties, and one more.
+        assert_eq!(passes, 2 + 31, "every pass runs");
         assert_eq!(crate::eval::SAME_DATA_CHECKS.with(std::cell::Cell::get), 0);
     }
 
     /// The guard above must not turn the comparison off where it can end the
-    /// passes.
+    /// passes: a chain of four reads and the margin are fewer passes than
+    /// the template has properties.
     #[test]
     fn a_chain_a_quiet_pass_can_end_is_compared_by_data() {
         let child = "amends \"Template.pkl\"\nw = 5\n";
-        let (_, passes) = evaluate_amendment(&chain_of_objects(4), child);
+        let mut template = chain_of_objects(4);
+        for n in 0..8 {
+            template.push_str(&format!("y{n} = {n}\n"));
+        }
+        let (_, passes) = evaluate_amendment(&template, child);
         assert!(passes < 2 * 6, "{passes} passes");
         assert!(crate::eval::SAME_DATA_CHECKS.with(std::cell::Cell::get) > 0);
     }
@@ -11016,15 +11021,14 @@ mod late_binding_pass_tests {
     /// Passes that change nothing the data shows still run until more of them
     /// than the longest chain of forward references have passed, and that is
     /// what carries a change through a capture that lags behind. Counted: the
-    /// template's own pass, pass 0 of the amending module, and two quiet
-    /// passes beyond the chain. The amending module lists inherited properties
-    /// twice, so `x0 = x1` and `x1 = x2` in the second copy read the first.
+    /// template's own pass, pass 0 of the amending module, a pass for each
+    /// of the four reads in the chain, and two quiet passes beyond it.
     #[test]
     fn quiet_passes_run_past_the_longest_forward_chain() {
         let child = "amends \"Template.pkl\"\nw = 5\n";
         let (_, without_reads) = evaluate_amendment(&chain_of_objects(0), child);
         let (_, with_reads) = evaluate_amendment(&chain_of_objects(4), child);
-        assert_eq!((without_reads, with_reads), (1 + 1 + 2, 1 + 1 + 4));
+        assert_eq!((without_reads, with_reads), (1 + 1 + 2, 1 + 1 + 4 + 2));
     }
 
     /// A pass that fails and changes nothing is not repeated: errors are only
