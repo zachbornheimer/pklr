@@ -3192,10 +3192,12 @@ fn late_binding_reaches_through_a_recursive_lambda() {
     let temp = TestTempDir::new("pklr_test_late_binding_recursive_lambda");
     let dir = temp.path();
     // Each call goes back through the version of `sum` captured by an earlier
-    // pass, so a call eight deep needs a chain of eight versions.
+    // pass, so a call eight deep needs a chain of eight versions. The passes
+    // run once per property of the template, plus one, so it has enough.
+    let padding: String = (0..8).map(|n| format!("pad{n} = {n}\n")).collect();
     std::fs::write(
         dir.join("Template.pkl"),
-        "hidden sum = (x) -> if (x <= 0) first else sum.apply(x - 1) + step\nres = sum.apply(8)\nfirst = 2\nstep = 1\n",
+        format!("hidden sum = (x) -> if (x <= 0) first else sum.apply(x - 1) + step\nres = sum.apply(8)\nfirst = 2\nstep = 1\n{padding}"),
     )
     .unwrap();
     std::fs::write(
