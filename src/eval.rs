@@ -10962,6 +10962,31 @@ mod late_binding_pass_tests {
         assert!(crate::eval::SAME_DATA_CHECKS.with(std::cell::Cell::get) > 0);
     }
 
+    /// The same chain, of objects that differ from one pass to the next only
+    /// in their bare elements, which are not in the member map: each holds
+    /// the elements of the next, and the last holds `base`.
+    fn chain_of_elements(reads: usize) -> String {
+        let mut template = String::from("base = 1\n");
+        for n in 0..reads {
+            template.push_str(&format!("x{n} = new Dynamic {{ w = 0; ...x{} }}\n", n + 1));
+        }
+        template.push_str(&format!("x{reads} = new Dynamic {{ w = 0; base }}\n"));
+        template
+    }
+
+    /// A change that shows only in the elements of an object is a change, and
+    /// keeps the passes running as one in a member does.
+    #[test]
+    fn a_change_only_in_elements_restarts_the_quiet_count() {
+        let child = "amends \"Template.pkl\"\nbase = 10\n";
+        let (_, short) = evaluate_amendment(&chain_of_elements(3), child);
+        let (_, long) = evaluate_amendment(&chain_of_elements(9), child);
+        // The template's own pass and pass 0, then the passes the last change
+        // takes to arrive (one per link, as the elements travel the chain)
+        // and the quiet ones that follow it: the chain and the margin.
+        assert_eq!((short, long), (7, 13));
+    }
+
     /// Values that every pass reproduces end the passes at the first that
     /// changes nothing, however long the chain: that pass would be repeated.
     /// Counted: the template's own pass and pass 0 of the amending module.

@@ -807,11 +807,62 @@ fn object_shape(source: Option<&ObjectSource>) -> (ObjectKind, Option<&str>, Opt
     })
 }
 
+/// Whether two objects' sources hold the same data that is not in the member
+/// map: the bare elements of a `Dynamic`, the members that failed to evaluate,
+/// and the names of the properties evaluated, which include hidden ones. The
+/// definition-site scope is not compared: it is flattened only when something
+/// reads it, and flattening is the cost the lazy capture exists to avoid. What
+/// else a source holds (the entries, the class flags, the deprecations) comes
+/// from the object's syntax and class, which every evaluation of it shares.
+fn same_source_data(
+    a: Option<&Arc<ObjectSource>>,
+    b: Option<&Arc<ObjectSource>>,
+    equal: &mut EqualPairs,
+    nested: bool,
+    depth: usize,
+) -> bool {
+    let (a, b) = match (a, b) {
+        (None, None) => return true,
+        (Some(a), Some(b)) => (a, b),
+        (Some(only), None) | (None, Some(only)) => {
+            return only.elements.is_empty() && only.poisoned_members.is_none();
+        }
+    };
+    if Arc::ptr_eq(a, b) {
+        return true;
+    }
+    // Most objects have neither: nothing to remember, and a short compare.
+    let poisoned = match (&a.poisoned_members, &b.poisoned_members) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+        _ => false,
+    };
+    if !poisoned || a.evaluated_properties != b.evaluated_properties {
+        return false;
+    }
+    if a.elements.is_empty() || b.elements.is_empty() {
+        return a.elements.len() == b.elements.len();
+    }
+    let pair = (Arc::as_ptr(a) as usize, Arc::as_ptr(b) as usize, nested);
+    if equal.contains(&pair) {
+        return true;
+    }
+    let same = a.elements.len() == b.elements.len()
+        && a.elements
+            .iter()
+            .zip(&b.elements)
+            .all(|(a, b)| same_data(a, b, equal, nested, depth + 1));
+    if same {
+        equal.insert(pair);
+    }
+    same
+}
+
 /// How deeply `same_data` follows nested values. Each level takes a stack
 /// frame, so a value nested deeper is treated as not known to be equal.
 const SAME_DATA_MAX_DEPTH: usize = 512;
 
-/// Objects, lists and captured scopes already found equal, by address, and
+/// Objects, lists, sources and captured scopes already found equal, by address, and
 /// whether their lambdas were compared by body only (`nested`).
 type EqualPairs = HashSet<(usize, usize, bool)>;
 
@@ -854,6 +905,7 @@ fn same_data(a: &Value, b: &Value, equal: &mut EqualPairs, nested: bool, depth: 
         (Value::String(a), Value::String(b)) => a == b,
         (Value::Object(a, a_source), Value::Object(b, b_source)) => {
             object_shape(a_source.as_deref()) == object_shape(b_source.as_deref())
+                && same_source_data(a_source.as_ref(), b_source.as_ref(), equal, nested, depth)
                 && same_members(a, b, equal, nested, depth)
         }
         (Value::List(a), Value::List(b)) => {
@@ -899,7 +951,8 @@ fn same_data(a: &Value, b: &Value, equal: &mut EqualPairs, nested: bool, depth: 
 
 impl Value {
     /// Whether `other` holds the same data as `self`: the same members, items
-    /// and scalars in the same order, objects of the same kind and class, and
+    /// and scalars in the same order, objects of the same kind and class with
+    /// the same elements, hidden property names and failed members, and
     /// lambdas with the same parameters, body and captured data.
     ///
     /// This is not `==`. An object's [`ObjectSource`] holds the scopes it was
@@ -1289,6 +1342,156 @@ mod same_data_tests {
         };
         assert!(!capture(a.clone()).same_data(&capture(make(&["x"], &other_body))));
         assert!(!capture(a.clone()).same_data(&capture(make(&["z"], &body))));
+    }
+
+    /// An object with the members `members` and a source holding the other
+    /// data an object carries.
+    fn object_with_source(
+        members: Vec<(&str, Value)>,
+        elements: Vec<Value>,
+        hidden: &[&str],
+        poisoned: Option<&[(&str, &str)]>,
+    ) -> Value {
+        let map: ObjectMap = members.into_iter().map(|(k, v)| (k.into(), v)).collect();
+        let source = ObjectSource {
+            entries: Vec::new().into(),
+            captured: crate::eval::SourceScope::default(),
+            body_members: HashSet::default(),
+            is_open: true,
+            is_abstract: false,
+            type_name: None,
+            type_identity: None,
+            parent_type_names: Vec::new(),
+            parent_type_identities: Vec::new(),
+            entry_scopes: Vec::new(),
+            evaluated_properties: map
+                .keys()
+                .cloned()
+                .chain(hidden.iter().map(|name| Arc::from(*name)))
+                .collect(),
+            elements,
+            mapping_value_types: Vec::new(),
+            deprecated: IndexMap::new(),
+            poisoned_members: poisoned.map(|members| {
+                Arc::new(
+                    members
+                        .iter()
+                        .map(|(name, message)| {
+                            (
+                                Arc::from(*name),
+                                PoisonedMember {
+                                    message: message.to_string(),
+                                    rendered: false,
+                                },
+                            )
+                        })
+                        .collect(),
+                )
+            }),
+            kind: ObjectKind::Object,
+            is_parsed_json: false,
+            prototype: None,
+        };
+        Value::Object(Arc::new(map), Some(Arc::new(source)))
+    }
+
+    /// The bare elements of an object are not in its member map, but `xml.Element`
+    /// renders them, so objects that differ only there are not the same.
+    #[test]
+    fn objects_with_other_elements_are_not_the_same() {
+        let with = |elements: Vec<Value>| {
+            object_with_source(vec![("w", Value::Int(0))], elements, &[], None)
+        };
+        let a = with(vec![Value::Int(1), Value::Int(2)]);
+        assert!(a.same_data(&with(vec![Value::Int(1), Value::Int(2)])));
+        assert!(!a.same_data(&with(vec![Value::Int(1), Value::Int(3)])));
+        assert!(!a.same_data(&with(vec![Value::Int(1)])));
+        assert!(!a.same_data(&with(vec![])));
+        assert!(!with(vec![]).same_data(&a));
+        // An element is compared as deeply as a member is.
+        let nested = |n| with(vec![object(vec![("v", Value::Int(n))])]);
+        assert!(nested(1).same_data(&nested(1)));
+        assert!(!nested(1).same_data(&nested(2)));
+    }
+
+    /// A member that failed to evaluate reports its error when read.
+    #[test]
+    fn objects_with_other_failed_members_are_not_the_same() {
+        let with = |poisoned: Option<&[(&str, &str)]>| {
+            object_with_source(vec![("w", Value::Int(0))], vec![], &[], poisoned)
+        };
+        let a = with(Some(&[("p", "boom")]));
+        assert!(a.same_data(&with(Some(&[("p", "boom")]))));
+        assert!(!a.same_data(&with(Some(&[("p", "bang")]))));
+        assert!(!a.same_data(&with(Some(&[("q", "boom")]))));
+        assert!(!a.same_data(&with(Some(&[("p", "boom"), ("q", "boom")]))));
+        assert!(!a.same_data(&with(None)));
+        assert!(!with(None).same_data(&a));
+    }
+
+    /// Hidden properties are not in the member map either, but a read of one
+    /// finds it by name.
+    #[test]
+    fn objects_with_other_hidden_property_names_are_not_the_same() {
+        let with =
+            |hidden: &[&str]| object_with_source(vec![("w", Value::Int(0))], vec![], hidden, None);
+        assert!(with(&["h"]).same_data(&with(&["h"])));
+        assert!(!with(&["h"]).same_data(&with(&["g"])));
+        assert!(!with(&["h"]).same_data(&with(&[])));
+    }
+
+    /// An object without a source has no elements and no failed members.
+    #[test]
+    fn an_object_without_a_source_is_the_same_as_one_with_an_empty_source() {
+        let bare = object(vec![("w", Value::Int(0))]);
+        let empty = object_with_source(vec![("w", Value::Int(0))], vec![], &[], None);
+        assert!(bare.same_data(&empty));
+        assert!(empty.same_data(&bare));
+        let with_elements =
+            object_with_source(vec![("w", Value::Int(0))], vec![Value::Null], &[], None);
+        assert!(!bare.same_data(&with_elements));
+        assert!(!with_elements.same_data(&bare));
+        let failed = object_with_source(
+            vec![("w", Value::Int(0))],
+            vec![],
+            &[],
+            Some(&[("p", "boom")]),
+        );
+        assert!(!bare.same_data(&failed));
+        assert!(!failed.same_data(&bare));
+    }
+
+    /// Lambdas inside what a lambda captured are compared by parameters and
+    /// body only, also where they are the elements of an object.
+    #[test]
+    fn lambdas_among_the_elements_of_a_capture_compare_by_body_only() {
+        let body = Arc::new(Expr::Ident("x".into()));
+        let element = |n: i64| {
+            object_with_source(
+                vec![],
+                vec![lambda_over(&body, vec![("n", Value::Int(n))])],
+                &[],
+                None,
+            )
+        };
+        assert!(!element(1).same_data(&element(2)));
+        let capturing = |n| lambda_over(&body, vec![("o", element(n))]);
+        assert!(capturing(1).same_data(&capturing(2)));
+    }
+
+    /// Each level holds the one below it as an element twice, so comparing the
+    /// elements without remembering which were compared takes exponential time.
+    #[test]
+    fn deeply_shared_elements_compare_in_linear_time() {
+        fn tower(levels: usize) -> Value {
+            let mut value = Value::Int(0);
+            for _ in 0..levels {
+                value = object_with_source(vec![], vec![value.clone(), value], &[], None);
+            }
+            value
+        }
+        assert!(tower(64).same_data(&tower(64)));
+        assert!(!tower(64).same_data(&tower(63)));
     }
 
     #[test]
