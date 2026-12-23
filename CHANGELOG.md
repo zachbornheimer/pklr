@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.2.0](https://github.com/jdx/pklr/compare/v7.1.0...v7.2.0) - 2026-12-23
+
+### Added
+
+- *(eval)* support pkl:semver ([#579](https://github.com/jdx/pklr/pull/579))
+
 ## [7.1.0](https://github.com/jdx/pklr/compare/v7.0.2...v7.1.0) - 2026-12-22
 
 ### Added
