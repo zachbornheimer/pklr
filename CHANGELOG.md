@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [8.0.1](https://github.com/jdx/pklr/compare/v8.0.0...v8.0.1) - 2026-12-28
+
+### Fixed
+
+- *(eval)* accept `new { }` for a property typed with an alias of an imported class ([#591](https://github.com/jdx/pklr/pull/591))
+
 ## [8.0.0](https://github.com/jdx/pklr/compare/v7.1.0...v8.0.0) - 2026-12-23
 
 ### Added
